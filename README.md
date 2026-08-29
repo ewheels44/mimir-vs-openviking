@@ -62,20 +62,23 @@ export OPENROUTER_API_KEY=sk-...
 python3 mimir_bridge_client.py --project /path/to/indexed/project --queries queries.json
 ```
 
-Expected shape of the offline result: the tiered arm loads the L0 tree (one line per file,
-~15 tokens × ~20 files) plus L1 overviews for 2–3 directories plus L2 for 2–4 files —
-roughly an order of magnitude fewer tokens than loading top-3 whole-file chunks — while
-matching the flat arm's ground-truth coverage. The flat arm's failure is not recall; it is
-**granularity**: to be safe it must load whole chunks, and `top_k` that stays competitive on
-coverage starts paying for irrelevant files too.
+Expected shape of the offline result — and the honest headline: **at toy scale with
+mechanically-derived summaries, flat top-k wins.** The flat arm reaches 100% ground-truth
+coverage on q1/q3 at 486–544 tokens; the tiered arm pays 876–989 tokens and still plateaus
+below 100% (its L0/L1 are keyword-matched docstring/signature summaries, not the
+semantically-written summaries OpenViking generates with a VLM at write time). Both arms
+plateau identically (67%) on the two scatter queries where ranking/triage misses a
+ground-truth file. That is the finding: **tiered loading is not intrinsically cheaper —
+its benefit is conditional on summary quality and on corpora large enough that top-k
+ranking degrades.** Neither condition exists in a 16-file toy repo, and the demo is
+designed to show exactly that boundary rather than pretend the paradigm always wins.
 
 ## Results
 
-**Pending.** Protocol: run `scenario.py` for the simulated arms; run
-`mimir_bridge_client.py` against a Mimir-indexed copy of `toyrepo/` for the real arm
-(`search` action, `top_k=3`, same queries). Fill RESULTS.md with measured tokens per query,
-not estimates. Mimir-side numbers will include its artifact/cache hits if any occur —
-reported separately from the cold-path cost.
+**Simulated arms: measured** (deterministic, reproducible via `python3 scenario.py`; full
+tables in RESULTS.md). **Real-Mimir arm: pending** a key and an indexed project — protocol
+in RESULTS.md. Mimir-side numbers will come from its own `cost_metrics.jsonl` logging, not
+estimates; artifact/cache hits reported separately from cold-path cost.
 
 ## What this means for Mimir
 
@@ -85,22 +88,24 @@ Grounded in Mimir's actual architecture (query_router.py, artifacts.py, knowledg
    The router's first two steps — artifact keyword match and semantic cache — only fire for
    *repeated or pre-compiled* question types. A first-time orientation query falls through to
    classification and retrieval, and every retrieval path returns chunk-level context at one
-   granularity. A falsifiable claim: for query #4 ("which components touch Redis") indexed
-   cold, `enrich_task` returns ≥2 full chunks where an L0-first pass would return one line
-   per file (~15 tokens each) and escalate to L2 for exactly two files. Measure with
-   `cost_metrics.jsonl` — Mimir already logs tokens per query.
+   granularity. Falsifiable: for query #4 indexed cold with no matching artifact,
+   `enrich_task` returns full chunks where an L0-first pass would return one line per file
+   (~10–20 tokens each) and escalate only for relevant files. Measure via `cost_metrics.jsonl`
+   — Mimir already logs tokens per query.
 
-2. **Mimir's knowledge graph partially mitigates, only for structural queries.** `graph_neighbors`
-   can surface related files without loading them (edges: imports/calls/inherit, AST-extracted).
-   But that helps only when the query names entities the AST graph knows. "Which components touch
-   Redis" has no AST edge — Redis appears in docstrings and string literals. The mitigation does
-   not apply, and that is testable: ask the bridge `graph_neighbors` for "redis" and observe
-   the miss.
+2. **But the toy result warns against importing the fix wholesale.** Flat fixed-granularity
+   retrieval is *fine* at small-to-medium repo scale — Mimir's actual target. The plateau
+   behavior worth testing in Mimir is at large-repo scale, where top-k over many chunks
+   starts missing ground truth (both arms plateau here when triage fails — the failure is
+   shared). The OpenViking question for Mimir is empirical: does Mimir's hybrid ranking
+   plateau on repos ~100× this toy? That is testable with the bridge on a real repo without
+   changing any Mimir code.
 
-3. **The closest existing analog to L0 is Mimir's artifact system, and that suggests the fix.**
-   Artifacts are pre-compiled, dependency-tracked, zero-token answers — the same "pay at write
-   time, not query time" trade OpenViking makes with its L0/L1 pre-processing. But artifacts are
-   curated (6 types, hand-seeded). Auto-generating an L0 line per indexed file and an L1 overview
-   per directory at index time would extend Mimir's own established pattern into a tiered loading
-   path, at one-time embedding/cost per file. Whether the win justifies the index-time cost is
-   exactly what RESULTS.md's real-Mimir run is designed to answer.
+3. **Mimir's closest analog to L0 is its artifact system, and the artifact pattern suggests
+   the conditional fix.** Artifacts are pre-compiled, dependency-tracked, zero-token answers —
+   the same "pay at write time, not query time" trade OpenViking makes with L0/L1
+   pre-processing. But artifacts are curated (6 types, hand-seeded), so they cover repeated
+   questions only. Auto-generating an L0 line per indexed file and an L1 per directory at
+   index time extends Mimir's own established pattern into a tiered path — and the toy result
+   says the win, if any, must come from *semantic* summary quality at write time, not from
+   tiering alone. Mechanical docstring-derived summaries measured worse than plain top-k here.

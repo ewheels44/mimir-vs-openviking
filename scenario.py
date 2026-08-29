@@ -1,28 +1,34 @@
 #!/usr/bin/env python3
-"""Run the orientation scenario through both simulated arms.
+"""Run the orientation scenario through both simulated arms and report the
+tokens-vs-coverage frontier.
 
-Arm 1 (flat)     : TF-IDF top-k whole-file chunks — Mimir's retrieval *shape*.
-Arm 2 (tiered)   : L0 tree walk -> L1 directory overviews -> L2 on demand,
-                   mirroring OpenViking's directory-recursive escalation.
+Arm 1 (flat)   : TF-IDF top-k whole-file chunks, swept over k=1..6 — Mimir's
+                 retrieval *shape* (fixed granularity, similarity ranking,
+                 top-k full-text loads).
+Arm 2 (tiered) : L0 tree walk -> L1 overviews of top-2 directories -> L2 of
+                 top-2 files, mirroring OpenViking's directory-recursive
+                 escalation.
 
-Reports tokens loaded and ground-truth coverage per query. Deterministic, offline.
+The honest comparison is not "who loads fewer tokens" in isolation — the flat
+arm can always load less by taking k=1. It is: **for a given ground-truth
+coverage target, how many context tokens does each strategy spend**, and how
+much does each spend when it reaches full coverage. Deterministic, offline.
 """
 
 import json
 from pathlib import Path
 
-from flat_baseline import TOP_K, _tfidf_matrix, load_chunks, search
+from flat_baseline import _tfidf_matrix, load_chunks, search
 from tiered_index import build
 
 HERE = Path(__file__).resolve().parent
 
 
-def run_flat(query: str) -> dict:
+def run_flat(query: str, k: int) -> dict:
     chunks = load_chunks()
     weights = _tfidf_matrix(chunks)
-    hits = search(chunks, weights, query, TOP_K)
-    return {"strategy": f"flat top-{TOP_K} whole-file chunks",
-            "files_surfaced": [h["uri"] for h in hits],
+    hits = search(chunks, weights, query, k)
+    return {"files_surfaced": [h["uri"] for h in hits],
             "tokens_loaded": sum(h["tokens"] for h in hits)}
 
 
@@ -34,11 +40,11 @@ def run_tiered(query: str, tiers: dict) -> dict:
         t = set(re.findall(r"[a-z0-9_]+", text.lower()))
         return len(q & t) / (len(q) or 1)
 
-    loaded = {"l0": True, "l1": [], "l2": []}
     tokens = sum(len(v.split()) for v in tiers["l0"].values())
+    loaded = {"l0": len(tiers["l0"]), "l1": [], "l2": []}
 
     dir_scores = sorted(((score(tiers["l1"][d]), d) for d in tiers["l1"]), reverse=True)
-    for s, d in dir_scores[:2]:
+    for s, d in dir_scores:
         if s == 0:
             break
         loaded["l1"].append(d)
@@ -46,48 +52,38 @@ def run_tiered(query: str, tiers: dict) -> dict:
 
     file_scores = []
     for d in loaded["l1"]:
-        for fname in tiers["l1"][d].splitlines():
-            uri = f"{d}/{fname.split(':')[0]}"
-            file_scores.append((score(fname), uri))
-    for s, uri in sorted(file_scores, reverse=True)[:4]:
-        if s == 0:
+        for line in tiers["l1"][d].splitlines():
+            uri = f"{d}/{line.split(':')[0]}"
+            file_scores.append((score(line), uri))
+    for s, uri in sorted(file_scores, reverse=True):
+        if s == 0 or len(loaded["l2"]) >= 5:
             break
         loaded["l2"].append(uri)
         tokens += len(tiers["l2"][uri].split())
 
-    return {"strategy": "tiered L0->L1->L2",
-            "files_surfaced": loaded["l2"],
-            "tokens_loaded": tokens,
-            "escalation": loaded}
+    return {"files_surfaced": loaded["l2"], "tokens_loaded": tokens}
 
 
 def main() -> None:
     queries = json.loads((HERE / "queries.json").read_text())["queries"]
     tiers = build()
+    ks = [1, 2, 3, 4, 5, 6]
 
-    print(f"{'query':<28} {'flat: tokens':>12} {'flat: cov':>10} "
-          f"{'tiered: tokens':>15} {'tiered: cov':>12}")
-    print("-" * 82)
-    rows = []
     for q in queries:
-        flat = run_flat(q["query"])
-        tiered = run_tiered(q["query"], tiers)
         gt = set(q["ground_truth"])
-        flat_cov = len(gt & set(flat["files_surfaced"])) / len(gt)
-        tier_cov = len(gt & set(tiered["files_surfaced"])) / len(gt)
-        print(f"{q['id']:<28} {flat['tokens_loaded']:>12} {flat_cov:>9.0%} "
-              f"{tiered['tokens_loaded']:>15} {tier_cov:>11.0%}")
-        rows.append({"id": q["id"], "flat": {**flat, "coverage": flat_cov},
-                     "tiered": {**tiered, "coverage": tier_cov}})
+        print(f"\n{q['id']}  (ground truth: {len(gt)} files in {len({f.split('/')[0] for f in gt})} dirs)")
+        print(f"  {'k':>2}  {'flat tokens':>12} {'flat cov':>9}   tiered: "
+              f"{run_tiered(q['query'], tiers)['tokens_loaded']} tokens, "
+              f"coverage {len(gt & set(run_tiered(q['query'], tiers)['files_surfaced'])) / len(gt):.0%}")
+        for k in ks:
+            r = run_flat(q["query"], k)
+            cov = len(gt & set(r["files_surfaced"])) / len(gt)
+            bar = "#" * int(cov * 20)
+            print(f"  {k:>2}  {r['tokens_loaded']:>12} {cov:>8.0%}   {bar}")
 
-    flat_total = sum(r["flat"]["tokens_loaded"] for r in rows)
-    tier_total = sum(r["tiered"]["tokens_loaded"] for r in rows)
-    flat_cov = sum(r["flat"]["coverage"] for r in rows) / len(rows)
-    tier_cov = sum(r["tiered"]["coverage"] for r in rows) / len(rows)
-    print("-" * 82)
-    print(f"{'TOTAL':<28} {flat_total:>12} {flat_cov:>9.0%} {tier_total:>15} {tier_cov:>11.0%}")
-    print("\nThese are simulated-arm numbers. Real-Mimir numbers come from")
-    print("mimir_bridge_client.py + RESULTS.md once a key is provided.")
+    print("\nInterpretation: find the smallest token spend at which each arm")
+    print("reaches 100% ground-truth coverage per query. RESULTS.md records")
+    print("those numbers; the real-Mimir arm is mimir_bridge_client.py.")
 
 
 if __name__ == "__main__":
