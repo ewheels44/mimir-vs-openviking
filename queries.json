@@ -1,0 +1,24 @@
+{
+  "queries": [
+    {
+      "id": "q1_ratelimit",
+      "query": "Where is request rate limiting enforced, and what storage does it use?",
+      "ground_truth": ["ratelimit/limiter.py", "ratelimit/store.py", "api/middleware.py"]
+    },
+    {
+      "id": "q2_retry_path",
+      "query": "How does a failed customer charge end up being retried?",
+      "ground_truth": ["billing/charge.py", "workers/retry_worker.py", "workers/scheduler.py"]
+    },
+    {
+      "id": "q3_auth_to_billing",
+      "query": "What happens between JWT verification and the billing call on a paid endpoint?",
+      "ground_truth": ["auth/verifier.py", "api/middleware.py", "api/routes.py", "billing/charge.py"]
+    },
+    {
+      "id": "q4_redis",
+      "query": "Which components touch Redis, and for what?",
+      "ground_truth": ["ratelimit/store.py", "utils/redis_client.py", "ratelimit/config.py"]
+    }
+  ]
+}
